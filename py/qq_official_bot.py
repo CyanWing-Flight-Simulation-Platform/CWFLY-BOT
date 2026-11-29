@@ -825,32 +825,36 @@ def handle_command(content: str) -> str:
             options["originRunway"] = args[2].upper()
         if len(args) >= 4:
             options["destinationRunway"] = args[3].upper()
-        auto_note = ""
-        if not options:
-            auto = choose_runways(dep, arr)
-            options = auto["options"]
-            auto_note = auto["note"]
+        # 未指定跑道时交给 CTYFLY 接口自动推荐（同时给出 SID/STAR），
+        # 本地不再预选跑道，避免接口推荐跑道与本地选择不一致导致程序无法套用
+        explicit_runways = bool(options)
         try:
             data = query_bot_route(dep, arr, **options)
             costs = data.get("costs") or {}
             total = costs.get("total")
             lines = [f"🧭 **{dep} → {arr}**", "", f"- 🗓️ AIRAC：`{data.get('cycle') or '-'}`"]
-            if auto_note:
-                lines.append(f"- 🛫 跑道：{auto_note}")
+            sid_info = data.get("sid") or {}
+            star_info = data.get("star") or {}
+            if not explicit_runways:
+                runway_parts = []
+                if sid_info.get("runway"):
+                    runway_parts.append(f"{dep} {sid_info['runway']}")
+                if star_info.get("runway"):
+                    runway_parts.append(f"{arr} {star_info['runway']}")
+                if runway_parts:
+                    lines.append(f"- 🛫 跑道：{' / '.join(runway_parts)}（自动推荐）")
             if total:
                 lines.append(f"- 📏 总距离：`{round(float(total))} nm`")
             route = str(data.get("route") or "").strip()
             if route:
                 lines += ["", "**🗺️ 航路**", "```text", wrap_route(route), "```"]
-            sid = data.get("sid") or {}
-            if sid.get("exit"):
+            if sid_info.get("exit"):
                 lines.append(
-                    f"- 🛫 SID：`{sid.get('procedure') or '直飞'} → {sid.get('exit')}`"
+                    f"- 🛫 SID：`{sid_info.get('procedure') or '直飞'} → {sid_info.get('exit')}`"
                 )
-            star = data.get("star") or {}
-            if star.get("entry"):
+            if star_info.get("entry"):
                 lines.append(
-                    f"- 🛬 STAR：`{star.get('entry')} → {star.get('procedure') or '直飞'}`"
+                    f"- 🛬 STAR：`{star_info.get('entry')} → {star_info.get('procedure') or '直飞'}`"
                 )
             alt = data.get("alternatives") or []
             if alt:
