@@ -20,7 +20,35 @@ import botpy
 from botpy.message import GroupMessage
 
 ROOT = Path(__file__).resolve().parent.parent
-API_BASE = os.environ.get("CWFLY_API_URL", "http://127.0.0.1:3000/api").rstrip("/")
+
+
+def _load_dotenv() -> None:
+    """把 bot 根目录 .env 载入进程环境。
+
+    API_BASE / QQ_BOT_APPID 等在模块级读取，必须在这之前加载，否则 .env
+    里的 CWFLY_API_URL 不生效（会回落到错误端口，导致机场/气象接口全部失败）。
+    """
+    env_file = ROOT / ".env"
+    if not env_file.exists():
+        return
+    try:
+        for line in env_file.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            key, value = key.strip(), value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+                value = value[1:-1]
+            if key:
+                os.environ.setdefault(key, value)
+    except OSError:
+        pass
+
+
+_load_dotenv()
+
+API_BASE = os.environ.get("CWFLY_API_URL", "http://127.0.0.1:3001/api").rstrip("/")
 
 logging.basicConfig(
     level=logging.INFO,
