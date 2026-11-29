@@ -212,15 +212,86 @@ def api_get(path: str, **params) -> dict:
     return http_json(url, timeout=timeout)
 
 
+_AIRPORT_CSV_CACHE: dict[str, tuple[float, float]] | None = None
+
+
+def _airport_cached_position(icao: str) -> tuple[float, float] | None:
+    """从本地 OurAirports 缓存 CSV（bot 运行时生成）查机场坐标。"""
+    global _AIRPORT_CSV_CACHE
+    code = (icao or "").strip().upper()
+    if not code:
+        return None
+    if _AIRPORT_CSV_CACHE is None:
+        _AIRPORT_CSV_CACHE = {}
+        for path in (ROOT / "py" / "data" / "airports.csv", ROOT / "data" / "airports.csv"):
+            if not path.exists():
+                continue
+            try:
+                import csv
+
+                with path.open(encoding="utf-8", errors="replace", newline="") as fh:
+                    for row in csv.DictReader(fh):
+                        ident = (row.get("ident") or "").strip().upper()
+                        if not ident:
+                            continue
+                        try:
+                            _AIRPORT_CSV_CACHE[ident] = (
+                                float(row.get("latitude_deg")),
+                                float(row.get("longitude_deg")),
+                            )
+                        except (TypeError, ValueError):
+                            continue
+            except Exception as exc:  # noqa: BLE001 - 缓存不可用不影响主流程
+                log.warning("airport csv cache load failed: %s", exc)
+            break
+    return _AIRPORT_CSV_CACHE.get(code)
+
+
+def airport_meta(icao: str) -> tuple[tuple[float, float] | None, list[dict]]:
+    """一次请求 /content/{icao}，返回 (坐标, 跑道列表)。
+
+    跑道优先用机场接口返回的数据（带精确编号/长度），失败时由调用方回退静态表。
+    """
+    code = (icao or "").strip().upper()
+    if not code:
+        return None, []
+    position: tuple[float, float] | None = None
+    runways: list[dict] = []
+    try:
+        data = api_get(f"/content/{urllib.parse.quote(code)}").get("data") or {}
+        lat = data.get("lat", data.get("latitude"))
+        lon = data.get("lon", data.get("longitude"))
+        if lat is not None and lon is not None:
+            position = (float(lat), float(lon))
+        refs: list[tuple[str, int]] = []
+        for item in data.get("runways") or []:
+            if isinstance(item, dict):
+                ident = str(item.get("ident") or "").strip().upper()
+                try:
+                    length = int(item.get("length") or 0)
+                except (TypeError, ValueError):
+                    length = 0
+                if ident:
+                    refs.append((ident, length))
+            elif item:
+                refs.append((str(item).strip().upper(), 0))
+        runways = _parse_runway_refs(code, refs)
+    except Exception as exc:  # noqa: BLE001 - 接口不可用时回退静态表
+        log.debug("airport meta api failed for %s: %s", code, exc)
+    return position, runways
+
+
 def airport_position(icao: str) -> tuple[float, float] | None:
     try:
         data = api_get(f"/content/{urllib.parse.quote(icao.upper())}").get("data") or {}
-        lat, lon = data.get("lat"), data.get("lon")
-        if lat is None or lon is None:
-            return None
-        return float(lat), float(lon)
-    except Exception:  # noqa: BLE001
-        return None
+        lat = data.get("lat", data.get("latitude"))
+        lon = data.get("lon", data.get("longitude"))
+        if lat is not None and lon is not None:
+            return float(lat), float(lon)
+    except Exception as exc:  # noqa: BLE001 - 接口不可用时回退本地缓存
+        log.debug("airport position api failed for %s: %s", icao, exc)
+    # 回退：本地 OurAirports 缓存（跑道静态表不依赖坐标，仍可选出跑道）
+    return _airport_cached_position(icao)
 
 
 # 主要机场跑道静态兜底（ICAO: [(跑道编号, 长度米), ...]）
@@ -239,6 +310,7 @@ STATIC_RUNWAYS: dict[str, list[tuple[str, int]]] = {
     "ZPPP": [("03/21", 4500), ("04/22", 4000)],
     "ZSHC": [("06/24", 3400), ("07/25", 3600)],
     "ZSNJ": [("06/24", 3600), ("07/25", 3600)],
+    "ZSJN": [("01/19", 3600)],
     "ZSAM": [("05/23", 3400)],
     "ZSFZ": [("03/21", 3600)],
     "ZHHH": [("04L/22R", 3600), ("04R/22L", 3600)],
@@ -303,14 +375,18 @@ def fetch_metar_wind(icao: str) -> tuple[int | None, int, bool, str]:
         return None, 0, False, ""
 
 
-def fetch_runways(icao: str, lat: float, lon: float) -> list[dict]:
+def fetch_runways(icao: str, lat: float | None = None, lon: float | None = None) -> list[dict]:
+    icao = (icao or "").upper()
     if icao in _RUNWAY_CACHE:
         return _RUNWAY_CACHE[icao]
-    # 先用静态表，避免公共 Overpass 限流影响普通查询
+    # 先用静态表，避免公共 Overpass 限流影响普通查询（静态表不需要坐标）
     if icao in STATIC_RUNWAYS:
         runways = _parse_runway_refs(icao, STATIC_RUNWAYS[icao])
         _RUNWAY_CACHE[icao] = runways
         return runways
+    if lat is None or lon is None:
+        # 没有坐标无法查 Overpass，等后续有坐标时再试
+        return []
     query = (
         f'[out:json][timeout:12];way["aeroway"="runway"]'
         f"(around:6000,{lat},{lon});out tags center;"
@@ -358,11 +434,14 @@ def choose_runways(dep: str, arr: str) -> dict:
     result: dict[str, str] = {}
     notes: list[str] = []
     for icao in (dep, arr):
-        pos = airport_position(icao)
+        pos, api_runways = airport_meta(icao)
         wind_dir, speed, variable, _metar = fetch_metar_wind(icao)
-        runway = None
-        if pos:
-            runway = runway_for_wind(fetch_runways(icao, *pos), wind_dir, variable)
+        runways = api_runways or fetch_runways(
+            icao,
+            pos[0] if pos else None,
+            pos[1] if pos else None,
+        )
+        runway = runway_for_wind(runways, wind_dir, variable)
         if runway:
             result["originRunway" if icao == dep else "destinationRunway"] = runway["ident"]
             if variable or wind_dir is None:
@@ -393,6 +472,22 @@ def initial_bearing(a: tuple[float, float], b: tuple[float, float]) -> float:
 def clean_content(content: str) -> str:
     content = re.sub(r"<@!?[0-9A-Za-z_-]+>", " ", content or "")
     return re.sub(r"\s+", " ", content).strip()
+
+
+def wrap_route(route: str, width: int = 54) -> str:
+    """把长航路按词折行，QQ markdown 代码块不换行，折行后手机端可直接读全。"""
+    words = str(route or "").split()
+    lines: list[str] = []
+    current = ""
+    for word in words:
+        if current and len(current) + 1 + len(word) > width:
+            lines.append(current)
+            current = word
+        else:
+            current = f"{current} {word}".strip()
+    if current:
+        lines.append(current)
+    return "\n".join(lines)
 
 
 def truncate(text: str, limit: int = 1500) -> str:
@@ -718,7 +813,7 @@ def handle_command(content: str) -> str:
                 lines.append(f"- 📏 总距离：`{round(float(total))} nm`")
             route = str(data.get("route") or "").strip()
             if route:
-                lines += ["", "**🗺️ 航路**", "```text", route, "```"]
+                lines += ["", "**🗺️ 航路**", "```text", wrap_route(route), "```"]
             sid = data.get("sid") or {}
             if sid.get("exit"):
                 lines.append(
