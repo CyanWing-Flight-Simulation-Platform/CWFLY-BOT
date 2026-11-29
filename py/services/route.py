@@ -1,15 +1,30 @@
-"""航路查询服务 - 直接调用 CWFLY 官网航路 API。
+"""航路查询服务 - 调用 CTYFLY 官方机器人航路 API。
 
-推荐高度按 RVSM 规则计算：国内（中国大陆）用国内 RVSM，国外用国际 RVSM。
+接口：GET https://www.ccflysim.cn/api/bot/nav/route
+      ?origin=ZBAA&destination=ZSPD[&originRunway=36R][&destinationRunway=34L]
+文档：D:\\CTYFLY-WEB\\docs\\bot-nav-api.md
+
+- 无需登录；服务端配置 BOT_API_TOKEN 时必须带 X-API-Key（自动从 .env 读取）
+- 返回精简结构：cycle / route / sid / star / costs / alternatives
+- 推荐高度按 RVSM 规则计算：国内（中国大陆）用国内 RVSM，国外用国际 RVSM
+- 新接口不可用时回退到 CWFLY 后端的本地估算接口（大圆距离 + DCT）
 """
+import logging
 import math
 import re
+from urllib.parse import urlencode
 
+from .. import config
 from . import http
 
-CFY_API = 'https://www.ccflysim.cn:8443/api'
+API_URL = config.BOT_NAV_API_URL
+API_TOKEN = config.BOT_API_TOKEN
+CWFLY_API_URL = config.CWFLY_API_URL
+API_TIMEOUT = 90  # 官方文档建议机器人超时 90s（实时规划可能需要数秒）
 
-# 常用机场坐标（用于计算航向/距离，缺失时跳过 RVSM 推荐）
+log = logging.getLogger(__name__)
+
+# 常用机场坐标（新接口未返回坐标/失败时的兜底，用于计算航向/距离与 RVSM 推荐）
 AIRPORT_COORDS = {
     'ZSSS': {'lat': 31.1979, 'lon': 121.3363}, 'ZSPD': {'lat': 31.1434, 'lon': 121.8053},
     'ZBAA': {'lat': 40.0799, 'lon': 116.6031}, 'ZBAD': {'lat': 39.5098, 'lon': 116.4105},
@@ -98,7 +113,7 @@ def fl_to_meters_cn(fl):
 
 
 def estimate_base_alt(nm):
-    """无官网高度时按距离估算基准高度。"""
+    """无巡航高度时按距离估算基准高度。"""
     if nm < 400:
         return 29000
     if nm < 800:
@@ -108,64 +123,143 @@ def estimate_base_alt(nm):
     return 37000
 
 
-async def query_route(dep, arr):
-    """查询航路（官网 API，返回 SimBrief 格式）。"""
+def _coord(pair):
+    """从新接口返回的 {lat, lon} 或本地坐标表里取坐标。"""
+    if not isinstance(pair, dict):
+        return None
     try:
-        url = f'{CFY_API}/route?dep={dep}&arr={arr}'
-        resp = await http.http_get(
-            url, timeout=15,
-            headers={'User-Agent': 'Mozilla/5.0 (compatible; CWFLY/1.0)'})
+        lat = float(pair.get('lat'))
+        lon = float(pair.get('lon'))
+    except (TypeError, ValueError):
+        return None
+    if lat == 0 and lon == 0:
+        return None
+    return lat, lon
+
+
+async def fetch_bot_route(dep, arr, origin_runway=None, destination_runway=None):
+    """调用 CTYFLY 官方机器人航路 API（GET）。失败抛 RuntimeError。"""
+    params = {'origin': dep.upper(), 'destination': arr.upper()}
+    if origin_runway:
+        params['originRunway'] = origin_runway.upper()
+    if destination_runway:
+        params['destinationRunway'] = destination_runway.upper()
+    url = f'{API_URL}?{urlencode(params)}'
+    headers = {
+        'Accept': 'application/json',
+        'User-Agent': 'CWFLY-Bot/1.0 (+https://www.cwflysim.cn)',
+    }
+    if API_TOKEN:
+        headers['X-API-Key'] = API_TOKEN
+    resp = await http.http_get(url, timeout=API_TIMEOUT, headers=headers)
+    if resp.status_code != 200:
+        message = ''
+        try:
+            message = (resp.json() or {}).get('error') or ''
+        except Exception as exc:  # noqa: BLE001 - 非 JSON 错误体
+            log.debug('航路 API 错误响应不是 JSON: %s', exc)
+        raise RuntimeError(message or f'HTTP {resp.status_code}')
+    data = resp.json()
+    if not isinstance(data, dict) or not data.get('ok'):
+        raise RuntimeError(str((data or {}).get('error') or '航路服务返回失败'))
+    return data
+
+
+async def _local_fallback(dep, arr):
+    """官方航路服务不可用时的本地估算（CWFLY 后端）。"""
+    try:
+        url = f'{CWFLY_API_URL}/charts/route/local?dep={dep}&arr={arr}'
+        resp = await http.http_get(url, timeout=8)
         if resp.status_code != 200:
-            return '航路服务暂时不可用。'
-        json_data = resp.json()
-        if json_data.get('success') is False:
-            return '航路服务暂时不可用。'
+            return None
+        data = resp.json()
+        if not data.get('success'):
+            return None
+        return data.get('data') or None
+    except Exception:  # noqa: BLE001 - 兜底失败不影响主流程
+        return None
 
-        lines = [f'航路查询 {dep} → {arr}']
 
-        # 官网 API 返回 SimBrief 文本格式，提取 Route= 与 Altitude=
-        route_str = json_data.get('route') or ''
-        altitude = None
-        route_line = None
-        m = re.search(r'Altitude=(\S+)', route_str)
-        if m:
-            altitude = m.group(1)
-        m = re.search(r'Route=\s*([^\r\n]+)', route_str)
-        if m:
-            route_line = m.group(1)
-        if route_line:
-            r = route_line.strip()
-            lines.append(f'航路：{r[:500] + "…" if len(r) > 500 else r}')
+def _recommend_altitude(lines, dep, arr, nm, origin, destination):
+    """追加 RVSM 推荐高度。"""
+    domestic = is_domestic_icao(dep) and is_domestic_icao(arr)
+    dep_pos = _coord(origin) or _coord(AIRPORT_COORDS.get(dep.upper()))
+    arr_pos = _coord(destination) or _coord(AIRPORT_COORDS.get(arr.upper()))
+    eastward = None
+    if dep_pos and arr_pos:
+        bearing = get_initial_bearing(dep_pos[0], dep_pos[1], arr_pos[0], arr_pos[1])
+        eastward = bearing < 180
+        if nm is None:
+            nm = great_circle_nm(dep_pos[0], dep_pos[1], arr_pos[0], arr_pos[1])
+    if eastward is None:
+        return
+    base = estimate_base_alt(nm or 0)
+    fl = round_to_rvsm(base, eastward, domestic)
+    direction = '东向' if eastward else '西向'
+    if domestic:
+        meters = fl_to_meters_cn(fl)
+        label = f'{meters}米' if meters else f'FL{fl}'
+        lines.append(f'推荐高度：{label}（国内RVSM·{direction}）')
+    else:
+        lines.append(f'推荐高度：FL{fl}（国际RVSM·{direction}）')
 
-        # 计算推荐高度（按国内/国外 RVSM 规则）
-        dep_pos = AIRPORT_COORDS.get(dep.upper())
-        arr_pos = AIRPORT_COORDS.get(arr.upper())
-        domestic = is_domestic_icao(dep) and is_domestic_icao(arr)
-        eastward = None
-        nm = None
-        if dep_pos and arr_pos:
-            bearing = get_initial_bearing(dep_pos['lat'], dep_pos['lon'],
-                                          arr_pos['lat'], arr_pos['lon'])
-            eastward = bearing < 180
-            nm = great_circle_nm(dep_pos['lat'], dep_pos['lon'],
-                                 arr_pos['lat'], arr_pos['lon'])
 
-        if eastward is not None:
-            base = float(altitude) if altitude else estimate_base_alt(nm or 0)
-            if base:
-                fl = round_to_rvsm(base, eastward, domestic)
-                direction = '东向' if eastward else '西向'
-                if domestic:
-                    # 中国 RVSM：米制显示（China RVSM FLAS）
-                    meters = fl_to_meters_cn(fl)
-                    label = f'{meters}米' if meters else f'FL{fl}'
-                    lines.append(f'推荐高度：{label}（国内RVSM·{direction}）')
-                else:
-                    # 国际 RVSM：英制 FL 显示
-                    lines.append(f'推荐高度：FL{fl}（国际RVSM·{direction}）')
-        elif altitude:
-            lines.append(f'推荐高度：{altitude}')
+def _format_route(data, dep, arr):
+    """把精简返回格式化为 QQ 机器人可直接发送的纯文本。"""
+    cycle = data.get('cycle') or '-'
+    costs = data.get('costs') or {}
+    total = costs.get('total')
+    nm = None
+    if isinstance(total, (int, float)) and total > 0:
+        nm = float(total)
 
+    lines = [f'航路查询 {dep} → {arr}']
+    head = f'AIRAC {cycle}'
+    if nm:
+        head += f' ｜ 总距离 {round(nm)} nm'
+    lines.append(head)
+
+    route = str(data.get('route') or '').strip()
+    if route:
+        shown = route if len(route) <= 500 else route[:500] + '…'
+        lines.append(f'航路：{shown}')
+
+    sid = data.get('sid') or {}
+    if sid.get('exit'):
+        lines.append(f"SID：{sid.get('procedure') or '直飞'} → {sid.get('exit')}")
+    star = data.get('star') or {}
+    if star.get('entry'):
+        lines.append(f"STAR：{star.get('entry')} → {star.get('procedure') or '直飞'}")
+
+    _recommend_altitude(lines, dep, arr, nm, data.get('origin'), data.get('destination'))
+
+    alternatives = data.get('alternatives') or []
+    if alternatives:
+        alt = str(alternatives[0])
+        lines.append(f'备选：{alt if len(alt) <= 200 else alt[:200] + "…"}')
+
+    lines.append('航路仅供参考，以现场管制指令为准。')
+    return '\n'.join(lines)
+
+
+async def query_route(dep, arr, origin_runway=None, destination_runway=None):
+    """查询航路并返回机器人消息文本。"""
+    try:
+        data = await fetch_bot_route(dep, arr, origin_runway, destination_runway)
+        return _format_route(data, dep.upper(), arr.upper())
+    except Exception as exc:  # noqa: BLE001 - 对外只返回友好提示
+        message = str(exc)
+        if re.search(r'没有机场|没有该机场|not found', message, re.IGNORECASE):
+            return f'导航数据中没有机场：{dep} 或 {arr}，请检查 ICAO 代码。'
+
+    local = await _local_fallback(dep, arr)
+    if local:
+        route = str(local.get('route') or 'DCT')
+        lines = [
+            f'航路查询 {dep.upper()} → {arr.upper()}',
+            f"距离：{local.get('distance')} nm ｜ 预计：{local.get('flight_time')}",
+            f'航路：{route}',
+            '官方航路服务暂不可用，以上为本地估算。',
+        ]
         return '\n'.join(lines)
-    except Exception:
-        return '航路服务暂时不可用。'
+    return '航路服务暂时不可用，请稍后重试。'

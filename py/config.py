@@ -57,6 +57,11 @@ WS_PORT = env_int('BOT_WS_PORT', 6700)
 ACCESS_TOKEN = env('ONEBOT_ACCESS_TOKEN', '')
 BOT_SELF_ID = env('BOT_SELF_ID', '')
 
+# ---- CTYFLY 官方机器人航路 API ----
+# 无需登录，服务端配置了 BOT_API_TOKEN 时需带 X-API-Key
+BOT_NAV_API_URL = env('BOT_NAV_API_URL', 'https://www.ccflysim.cn/api/bot/nav/route')
+BOT_API_TOKEN = env('BOT_API_TOKEN', '')
+
 # ---- 上游 API ----
 # ---- 后端 API（机器人不再直连 FSD）----
 CWFLY_API_KEY = env('CWFLY_API_KEY', '')

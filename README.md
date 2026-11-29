@@ -16,7 +16,7 @@ CWFLY 社区的 **QQ 群机器人**，通过 OneBot v11 协议接入（实测环
 | `/online` | 在线状态 | FSD 当前在线机组/管制列表 |
 | `/pilot <呼号>` | 机组查询 | 计划与实时位置 |
 | `/controller <席位>` | 管制查询 | 在线管制信息 |
-| `/route <起> <降>` | 航路 | 航路规划/推荐（主站或本地算法） |
+| `/route <起> <降> [起飞跑道] [到达跑道]` | 航路 | CTYFLY 官方机器人航路 API（实时规划，失败回退主站本地估算） |
 | `/chart <ICAO>` | 航图 | 机场航图链接/资源 |
 | `/event` | 活动 | 近期连飞活动 |
 | `/ai <问题>` | AI 问答 | OpenAI 兼容接口（模型可配） |
@@ -58,6 +58,8 @@ CWFLY 社区的 **QQ 群机器人**，通过 OneBot v11 协议接入（实测环
 | OneBot | `ONEBOT_ACCESS_TOKEN` | NapCat 的 access token |
 | OneBot | `BOT_SELF_ID` | 机器人 QQ 号 |
 | 主站 | `CWFLY_API_URL` | 主站 API（`http://127.0.0.1:3000/api`） |
+| 航路 API | `BOT_NAV_API_URL` | CTYFLY 官方机器人航路接口（默认 `https://www.ccflysim.cn/api/bot/nav/route`） |
+| 航路 API | `BOT_API_TOKEN` | 航路接口 `X-API-Key`（服务端未配置 Token 时留空） |
 | 后端 | `CWFLY_API_KEY` | 调用 `/api/online/snapshot` 的密钥（= 后端 `OPENAPI_KEY`） |
 
 
