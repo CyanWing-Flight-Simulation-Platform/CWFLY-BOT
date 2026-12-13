@@ -51,6 +51,52 @@ export async function getFsdStatus() {
   return { ...data, source: 'http', total: (data.pilots?.length || 0) + (data.controllers?.length || 0) }
 }
 
+/** 本地时间文案（图片卡片"更新于"用） */
+export function localTimeText(d = new Date()) {
+  const p2 = (n) => String(n).padStart(2, '0')
+  const off = -d.getTimezoneOffset() / 60
+  const sign = off >= 0 ? '+' : '-'
+  const abs = Math.abs(off)
+  const zone = `${sign}${p2(Math.floor(abs))}:${p2(Math.round((abs % 1) * 60))}`
+  return (
+    `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}T` +
+    `${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}${zone}`
+  )
+}
+
+/**
+ * /在线状态 图片卡片用的数据（含 ATIS、ATC-INFO、.break）
+ * @returns {Promise<{updatedAt:string,total:number,pilots:Array,controllers:Array,atis:Array}>}
+ */
+export async function getOnlineCardData() {
+  const data = await getFsdStatus()
+  const raw = getObserver().lastRaw || {}
+
+  // 按上线先后排（先连进来的在上面），与平台列表观感一致
+  const pilots = (data.pilots || []).slice().sort(
+    (a, b) => Number(a.starttime || 0) - Number(b.starttime || 0)
+  )
+  const controllers = (data.controllers || []).slice().sort((a, b) => {
+    if (a.onBreak !== b.onBreak) return a.onBreak ? 1 : -1
+    return String(a.callsign || '').localeCompare(String(b.callsign || ''))
+  })
+
+  const rawAtis = Array.isArray(raw.atis) ? raw.atis : []
+  const atis = rawAtis.map((a) => ({
+    callsign: a.callsign || a.station || a.cid || '',
+    frequency: Number(a.frequency || 0),
+    info: a.atis ?? a.info ?? a.text ?? ''
+  }))
+
+  return {
+    updatedAt: localTimeText(),
+    total: pilots.length + controllers.length,
+    pilots,
+    controllers,
+    atis
+  }
+}
+
 export async function queryPilot(callsign) {
   const key = String(callsign || '').toUpperCase()
   const client = getObserver()

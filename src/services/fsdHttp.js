@@ -33,6 +33,13 @@ class FsdHttpObserver extends EventEmitter {
     this._timer = null
     this._polling = false
     this._startedAt = 0
+    // 最近一次后端原始快照（含 ATIS / ATC INFO / .break 等图片卡片要用的字段）
+    this._lastRaw = null
+  }
+
+  /** 最近一次原始快照（未加工），供图片卡片取 ATIS 等额外字段 */
+  get lastRaw() {
+    return this._lastRaw
   }
 
   get isReady() {
@@ -99,6 +106,7 @@ class FsdHttpObserver extends EventEmitter {
 
   _apply(data) {
     const now = Date.now()
+    this._lastRaw = data
     const nextControllers = new Map()
     const nextPilots = new Map()
 
@@ -116,7 +124,12 @@ class FsdHttpObserver extends EventEmitter {
         visualrange: Number(raw.visualrange || 40),
         lat: Number(raw.lat || 0),
         lon: Number(raw.lon || 0),
-        atis: '',
+        atis: raw.atis ?? raw.textAtis ?? '',
+        // ATC INFO：不同后端字段名不一致，做防御式映射
+        info: raw.info ?? raw.atcInfo ?? raw.infoText ?? '',
+        // .break：管制员打了 .break 表示暂时离开
+        onBreak: Boolean(raw.break ?? raw.isbreak ?? raw.breakstatus ?? false),
+        closetime: raw.closetime ?? raw.closeTime ?? raw.endsAt ?? null,
         starttime: Number(raw.starttime || 0),
         lastSeen: now,
       }

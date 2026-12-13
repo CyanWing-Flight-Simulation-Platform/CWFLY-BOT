@@ -19,6 +19,32 @@ export function sendGroupMessage(ws, groupId, message) {
 }
 
 /**
+ * 发送图片（PNG Buffer）到群 —— OneBot 11 image 消息段，base64 内联，不落盘
+ * @param {import('ws').WebSocket} ws
+ * @param {number|string} groupId
+ * @param {Buffer} png
+ */
+export function sendGroupImage(ws, groupId, png) {
+  sendGroupMessage(ws, groupId, [imageSegment(png)])
+}
+
+/**
+ * 发送图片（PNG Buffer）到私聊
+ * @param {import('ws').WebSocket} ws
+ * @param {number|string} userId
+ * @param {Buffer} png
+ */
+export function sendPrivateImage(ws, userId, png) {
+  sendPrivateMessage(ws, userId, [imageSegment(png)])
+}
+
+/** 构造 image 消息段（base64 内联，无需要求 NapCat/Lagrange 能访问本地磁盘） */
+export function imageSegment(png) {
+  if (!Buffer.isBuffer(png) || png.length === 0) throw new Error('imageSegment: 需要非空 PNG Buffer')
+  return { type: 'image', data: { file: `base64://${png.toString('base64')}` } }
+}
+
+/**
  * 发送私聊消息
  * @param {import('ws').WebSocket} ws
  * @param {number|string} userId
